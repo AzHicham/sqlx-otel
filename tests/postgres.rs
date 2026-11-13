@@ -1591,3 +1591,28 @@ mod connection_lifecycle {
         admin.close().await;
     }
 }
+
+// ===========================================================================
+// APIs that take a plain sqlx pool
+// ===========================================================================
+
+/// `PgListener::connect_with` accepts only a `sqlx::PgPool`: `Pool::inner` provides it.
+#[tokio::test]
+#[serial]
+async fn listener_connects_through_inner_pool() {
+    let pool = test_pool().await;
+    let mut listener = sqlx::postgres::PgListener::connect_with(pool.inner())
+        .await
+        .unwrap();
+    listener.listen("sqlx_otel_inner").await.unwrap();
+
+    pool.execute("NOTIFY sqlx_otel_inner, 'ping'")
+        .await
+        .unwrap();
+
+    let notification = tokio::time::timeout(Duration::from_secs(5), listener.recv())
+        .await
+        .expect("no notification")
+        .unwrap();
+    assert_eq!(notification.payload(), "ping");
+}
