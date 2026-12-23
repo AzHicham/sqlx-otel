@@ -584,7 +584,8 @@ impl<DB: Database> Pool<DB> {
 /// `pending_requests` and `timeouts` are recorded. `acquire` returns an [`AcquiredConnection`],
 /// which records `db.client.connection.use_time` when dropped. `begin` returns a plain
 /// `sqlx::Transaction`, which does not report when it releases its connection, so that lease
-/// records no `use_time`; prefer the inherent [`Pool::begin`] where the concrete type is known.
+/// records no `use_time`, nor any `sqlx_otel.transaction.*` metric; prefer the inherent
+/// [`Pool::begin`] where the concrete type is known.
 /// Queries run through either are not instrumented.
 ///
 /// # Example

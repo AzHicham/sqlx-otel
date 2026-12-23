@@ -95,7 +95,7 @@ let pool = PoolBuilder::from(raw_pool)
 migrator.run(&pool).await?;
 ```
 
-The acquisition is measured (`wait_time`, `pending_requests`, `timeouts`, and `use_time` for `acquire`), but queries run on the acquired connection are not instrumented. `Acquire::begin` hands back a plain `sqlx::Transaction`, which records no `use_time`.
+The acquisition is measured (`wait_time`, `pending_requests`, `timeouts`, and `use_time` for `acquire`), but queries run on the acquired connection are not instrumented. `Acquire::begin` hands back a plain `sqlx::Transaction`, which records neither `use_time` nor the `sqlx_otel.transaction.*` metrics.
 
 For APIs that take nothing but a `sqlx::Pool`, `Pool::inner` returns the wrapped pool. Nothing done through it is instrumented:
 

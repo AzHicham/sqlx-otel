@@ -1165,7 +1165,116 @@ async fn acquire_trait_begin_measures_the_wait_only() {
         histogram_count(&tel, "db.client.connection.use_time"),
         uses_before
     );
+    for name in [
+        "sqlx_otel.transaction.begin.duration",
+        "sqlx_otel.transaction.duration",
+    ] {
+        assert_eq!(histogram_count(&tel, name), 0, "{name}");
+    }
     assert_eq!(pending_count(&tel), 0);
+}
+
+/// Both `Acquire` methods report a pool timeout like `Pool::acquire`, and start no lease.
+#[tokio::test]
+#[serial]
+async fn acquire_trait_reports_pool_timeouts() {
+    let tel = common::TestTelemetry::install();
+    let raw = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(50))
+        .connect(":memory:")
+        .await
+        .unwrap();
+    let pool = PoolBuilder::from(raw).build();
+    let held = sqlx::Acquire::acquire(&pool).await.unwrap();
+
+    assert!(matches!(
+        sqlx::Acquire::acquire(&pool).await,
+        Err(sqlx::Error::PoolTimedOut)
+    ));
+    assert!(matches!(
+        sqlx::Acquire::begin(&pool).await,
+        Err(sqlx::Error::PoolTimedOut)
+    ));
+
+    assert_eq!(timeout_count(&tel), 2);
+    assert_eq!(pending_count(&tel), 0);
+    assert_eq!(histogram_count(&tel, "db.client.connection.use_time"), 0);
+    drop(held);
+    assert_eq!(histogram_count(&tel, "db.client.connection.use_time"), 1);
+}
+
+/// A failing `BEGIN` reaches the caller of `Acquire::begin`, and the connection returns to the pool.
+#[tokio::test]
+#[serial]
+async fn acquire_trait_begin_failure_releases_the_connection() {
+    let tel = common::TestTelemetry::install();
+    // The connection already has an open transaction, which SQLite refuses to nest.
+    let raw = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(1))
+        .after_connect(|conn, _| Box::pin(async move { conn.execute("BEGIN").await.map(|_| ()) }))
+        .connect(":memory:")
+        .await
+        .unwrap();
+    let pool = PoolBuilder::from(raw).build();
+
+    let error = sqlx::Acquire::begin(&pool).await.unwrap_err();
+    assert!(
+        matches!(error, sqlx::Error::Database(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(histogram_count(&tel, "db.client.connection.wait_time"), 1);
+    assert_eq!(histogram_count(&tel, "db.client.connection.use_time"), 0);
+
+    drop(sqlx::Acquire::acquire(&pool).await.unwrap());
+    assert_eq!(histogram_count(&tel, "db.client.connection.use_time"), 1);
+}
+
+/// The lease keeps the attribution active when `Acquire::acquire` was called.
+#[tokio::test]
+#[serial]
+async fn acquire_trait_keeps_the_pool_attribution() {
+    const KEY: &str = "test.workload.kind";
+    let tel = common::TestTelemetry::install();
+    let pool = PoolBuilder::from(sqlx::SqlitePool::connect(":memory:").await.unwrap()).build();
+
+    let conn = sqlx_otel::PoolAttribution::new(KEY, "migrate")
+        .scope(sqlx::Acquire::acquire(&pool))
+        .await
+        .unwrap();
+    drop(conn);
+
+    let metrics = tel.metrics();
+    for name in [
+        "db.client.connection.wait_time",
+        "db.client.connection.use_time",
+    ] {
+        let metric = find_metric(&metrics, name).unwrap();
+        let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+            panic!("expected histogram")
+        };
+        let workloads: Vec<_> = histogram
+            .data_points()
+            .flat_map(opentelemetry_sdk::metrics::data::HistogramDataPoint::attributes)
+            .filter(|attribute| attribute.key.as_str() == KEY)
+            .map(|attribute| attribute.value.to_string())
+            .collect();
+        assert_eq!(workloads, ["migrate"], "{name}");
+    }
+}
+
+/// `AcquiredConnection` gives shared access to the backend connection and has a `Debug` form.
+#[tokio::test]
+#[serial]
+async fn acquired_connection_derefs_and_debugs() {
+    let _tel = common::TestTelemetry::install();
+    let pool = PoolBuilder::from(sqlx::SqlitePool::connect(":memory:").await.unwrap()).build();
+
+    let conn = sqlx::Acquire::acquire(&pool).await.unwrap();
+    let backend: &sqlx::SqliteConnection = &conn;
+    assert!(format!("{backend:?}").contains("SqliteConnection"));
+    assert_eq!(format!("{conn:?}"), "AcquiredConnection { .. }");
 }
 
 /// The use case `Acquire` exists for: a `Migrator` runs on the instrumented pool.
